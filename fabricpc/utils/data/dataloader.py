@@ -16,7 +16,6 @@ _TOKENIZERS_INSTALL_HINT = (
     "Install the text-data extras with: pip install -e '.[tfds]'"
 )
 
-
 class MnistLoader:
     """JAX-compatible data loader using TensorFlow Datasets.
 
@@ -268,7 +267,6 @@ class Cifar10Loader:
     def __len__(self):
         return self._num_batches
 
-
 class _TokenSequenceLoader:
     """Shared sliding-window next-token batching for token-level loaders.
 
@@ -308,7 +306,9 @@ class _TokenSequenceLoader:
                 continue  # drop incomplete last batch
 
             x = np.stack([self.data[i : i + self.seq_len] for i in batch_idx])
-            y = np.stack([self.data[i + 1 : i + self.seq_len + 1] for i in batch_idx])
+            y = np.stack(
+                [self.data[i + 1 : i + self.seq_len + 1] for i in batch_idx]
+            )
             # Yield integer target ids; one-hot happens in the training/eval step
             # to keep the host->device transfer int32 (see class docstring).
             yield x, y
@@ -316,14 +316,11 @@ class _TokenSequenceLoader:
     def __len__(self):
         return self._num_batches
 
-
 class CharDataLoader(_TokenSequenceLoader):
     """JAX-compatible character-level dataloader using TFDS.
 
     Loads the tiny_shakespeare dataset from TensorFlow Datasets and
-    yields batches of (x_indices, y_indices) for next-character prediction.
-    Targets are integer ids; one-hot encoding happens in the training/eval
-    step (see _TokenSequenceLoader).
+    yields batches of (x_indices, y_onehot) for next-character prediction.
 
     The vocabulary is always built from the train split to ensure consistent
     char-to-index mappings across all splits.
@@ -388,18 +385,15 @@ class CharDataLoader(_TokenSequenceLoader):
         """Convert an array of character indices back to a string."""
         return "".join(self.idx_to_char[int(i)] for i in indices)
 
-
 class BpeDataLoader(_TokenSequenceLoader):
     """JAX-compatible BPE tokenized data loader using TFDS.
 
     Loads pre-encoded Tiny Shakespeare BPE token sequences from .npy files
-    and yields batches of (x_indices, y_indices) for next-token prediction.
-    Targets are integer ids; one-hot encoding happens in the training/eval
-    step (see _TokenSequenceLoader).
+    and yields batches of (x_indices, y_onehot) for next-token prediction.
 
     The vocabulary is built from all splits of the Tiny Shakespeare dataset
     using a BPE tokenizer with vocab_size=11711. On first use, the tokenizer
-    is trained and all splits are encoded and cached to bpe_data_dir.
+    is trained and all splits are encoded and cached to bpe_data_dir. 
     Subsequent runs load directly from cache.
 
     Args:
@@ -424,12 +418,13 @@ class BpeDataLoader(_TokenSequenceLoader):
         shuffle: bool = True,
         seed: int = None,
         max_samples: int = None,
-        bpe_data_dir: str = "data/bpe_tokenized",
-        vocab_size: int = 11711,
+        dataset: str = "wikitext103",
+        bpe_data_dir: str = None,
+        vocab_size: int = 8000,
         verbose: bool = True,
-    ):
+    ):  
         from pathlib import Path
-
+        
         if not _TOKENIZERS_AVAILABLE:
             raise ImportError(_TOKENIZERS_INSTALL_HINT)
 
@@ -438,13 +433,16 @@ class BpeDataLoader(_TokenSequenceLoader):
         self.shuffle = shuffle
         self.seed = seed
 
+        if bpe_data_dir is None:
+            bpe_data_dir = f"data/bpe_{dataset}_v{vocab_size}"
+        
         bpe_dir = Path(bpe_data_dir)
         tokenizer_path = bpe_dir / "tokenizer.json"
         token_path = bpe_dir / f"{split}.npy"
 
         # Prepare tokenizer and encoded splits if not already cached
         if not tokenizer_path.exists() or not token_path.exists():
-            self._prepare(bpe_dir, vocab_size=vocab_size, verbose=verbose)
+            self._prepare(bpe_dir, dataset=dataset, vocab_size=vocab_size, verbose=verbose)
 
         tok = Tokenizer.from_file(str(tokenizer_path))
         self.vocab_size = tok.get_vocab_size()
@@ -457,12 +455,12 @@ class BpeDataLoader(_TokenSequenceLoader):
         self._init_sequence_indexing(max_samples)
 
     @staticmethod
-    def _prepare(bpe_dir, vocab_size: int = 11711, verbose: bool = True):
+    def _prepare(bpe_dir, dataset: str = "wikitext103", vocab_size: int = 8000, verbose: bool = True):
         """Train BPE tokenizer on all splits and encode each split to .npy."""
         import tensorflow_datasets as tfds
         import tensorflow as tf
         from pathlib import Path
-
+    
         tf.config.set_visible_devices([], "GPU")
         bpe_dir = Path(bpe_dir)
         bpe_dir.mkdir(parents=True, exist_ok=True)
@@ -470,13 +468,19 @@ class BpeDataLoader(_TokenSequenceLoader):
         tokenizer_path = bpe_dir / "tokenizer.json"
 
         def load_split(split):
-            ds = tfds.load("tiny_shakespeare", split=split)
-            return next(iter(ds))["text"].numpy().decode("utf-8")
+            if dataset == "wikitext103":
+                from datasets import load_dataset
+                hf_split = {"train": "train", "validation": "validation", "test": "test"}[split]
+                ds = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split=hf_split)
+                return "\n".join(t for t in ds["text"] if t.strip())
+            # default: tfds path (tiny_shakespeare, etc.)
+            ds = tfds.load(dataset, split=split)
+            return "\n".join(ex["text"].numpy().decode("utf-8") for ex in ds)
 
         # Train tokenizer on all splits for full vocabulary coverage
         if not tokenizer_path.exists():
             if verbose:
-                print("BpeDataLoader: training BPE tokenizer on Tiny Shakespeare...")
+                print(f"BpeDataLoader: training BPE tokenizer on {dataset}...")
             tokenizer = Tokenizer(BPE(unk_token="[UNK]"))
             tokenizer.pre_tokenizer = Whitespace()
             trainer = BpeTrainer(
@@ -516,7 +520,6 @@ class BpeDataLoader(_TokenSequenceLoader):
 
     def decode(self, indices) -> str:
         return self._tok.decode([int(i) for i in indices], skip_special_tokens=True)
-
 
 class FashionMnistLoader:
     """JAX-compatible Fashion-MNIST data loader using TensorFlow Datasets.

@@ -36,7 +36,9 @@ def trial_model(config, rng_key):
     batch_size = config.get("batch_size", 32)
     vocab_size = config.get("vocab_size", 65)
     weight_init_std = config.get("weight_init_std", 0.02)
+    dropout_rate = config.get("dropout_rate", 0.0)
     use_bpe = config.get("use_bpe", False)
+    max_samples = config.get("max_samples", 50000)
 
     if embed_dim % num_heads != 0:
         raise optuna.TrialPruned(
@@ -57,7 +59,7 @@ def trial_model(config, rng_key):
             batch_size=batch_size,
             shuffle=True,
             seed=42,
-            max_samples=50000,
+            max_samples=max_samples,
         )
         val_loader = BpeDataLoader(
             "validation", seq_len=seq_len, batch_size=batch_size, shuffle=False
@@ -69,7 +71,7 @@ def trial_model(config, rng_key):
             batch_size=batch_size,
             shuffle=True,
             seed=42,
-            max_samples=50000,
+            max_samples=max_samples,
         )
         val_loader = CharDataLoader(
             "validation", seq_len=seq_len, batch_size=batch_size, shuffle=False
@@ -84,6 +86,7 @@ def trial_model(config, rng_key):
         vocab_size=vocab_size,
         inference=inference,
         weight_init={"type": "normal", "std": weight_init_std},
+        dropout_rate=dropout_rate,
     )
 
     params = initialize_params(structure, rng_key)
@@ -113,6 +116,7 @@ def phase1_search_space(trial):
     eta_infer = trial.suggest_float("eta_infer", 0.01, 0.15)
     lr = trial.suggest_float("lr", 1e-5, 3e-4, log=True)
     weight_init_std = trial.suggest_float("weight_init_std", 0.01, 0.05, log=True)
+    dropout_rate = 0.1
 
     return {
         "embed_dim": embed_dim,
@@ -125,6 +129,8 @@ def phase1_search_space(trial):
         "eta_infer": eta_infer,
         "lr": lr,
         "weight_init_std": weight_init_std,
+        "dropout_rate": dropout_rate,
+        "max_samples": 150000,
     }
 
 
@@ -154,6 +160,10 @@ def phase2_search_space(trial, best_params):
         "infer_steps": trial.suggest_int(
             "infer_steps", max(min_infer_steps, infer_steps - 3), infer_steps + 5
         ),
+        "dropout_rate": trial.suggest_float(
+            "dropout_rate", 0.0, 0.3, step=0.025,  
+        ),
+        "max_samples": 450000,
     }
 
 
@@ -164,8 +174,8 @@ def phase2_search_space(trial, best_params):
 if __name__ == "__main__":
     seq_len = 128
     batch_size = 32
-    max_tuning_samples = 50000
-    use_bpe = False  # set to True for BPE tokenizer
+    max_tuning_samples = 150000 
+    use_bpe = True  # set to True for BPE tokenizer
 
     # Used only to get vocab_size training loaders are created per trial in trial_model
     if use_bpe:
@@ -202,7 +212,7 @@ if __name__ == "__main__":
     base_config = {
         "seq_len": seq_len,
         "vocab_size": vocab_size,
-        "num_epochs": 5,
+        "num_epochs": 3,
         "use_bpe": use_bpe,
     }
 
@@ -231,8 +241,8 @@ if __name__ == "__main__":
     results = tuner.tune(
         phase1_search_space=phase1_search_space,
         phase2_search_space=phase2_search_space,
-        n_trials_phase1=20,
-        n_trials_phase2=15,
+        n_trials_phase1=15,
+        n_trials_phase2=10,
         save_best_to=str(run_dir / "best_hyperparameters.txt"),
     )
 
@@ -240,15 +250,9 @@ if __name__ == "__main__":
         print("\n" + "=" * 60)
         print("TUNING COMPLETE")
         print("=" * 60)
-        print(f"Phase 1 Best Perplexity: {results['phase1_best_ppl']:.4f}")
-        # tune() returns a phase1-only dict when Phase 2 has no completed trial.
-        if "phase2_best_ppl" in results:
-            print(f"Phase 2 Best Perplexity: {results['phase2_best_ppl']:.4f}")
-            print("\nFinal parameters:")
-            for k, v in results["final_params"].items():
-                print(f"  {k}: {v}")
-            print(f"\nSaved to: {run_dir / 'best_hyperparameters.txt'}")
-        else:
-            print(
-                "Phase 2 produced no successful trials; only Phase 1 results are available."
-            )
+        print(f"Phase 1 Best Perplexity:     {results['phase1_best_ppl']:.4f}")
+        print(f"Phase 2 Best Perplexity: {results['phase2_best_ppl']:.4f}")
+        print(f"\nFinal parameters:")
+        for k, v in results["final_params"].items():
+            print(f"  {k}: {v}")
+        print(f"\nSaved to: {run_dir / 'best_hyperparameters.txt'}")

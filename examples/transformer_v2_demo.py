@@ -20,23 +20,6 @@ Usage:
     PYTHONPATH=. python examples/transformer_v2_demo.py
     PYTHONPATH=. python examples/transformer_v2_demo.py --mode backprop --lr 1e-3
     PYTHONPATH=. python examples/transformer_v2_demo.py --mode pc --depth 6 --num_epochs 10
-
-
-Results (default call):
-Model parameters: 108,353
-Vocab Size: 65
-Train Epoch 1/5, Energy: 274.3637, Loss: 2.1401, Perplexity: 8.50
-Train Epoch 2/5, Energy: 260.0219, Loss: 2.0280, Perplexity: 7.60
-Train Epoch 3/5, Energy: 250.6280, Loss: 1.9546, Perplexity: 7.06
-Train Epoch 4/5, Energy: 244.7030, Loss: 1.9089, Perplexity: 6.75
-Train Epoch 5/5, Energy: 242.0046, Loss: 1.8878, Perplexity: 6.61
-Training completed in 8772.4s
-Evaluation completed in 55.2s
-Test Accuracy:   35.92%
-Test CE Loss:    2.2108
-Test Perplexity: 9.12
---- Generating ---
-ROMEO: whou sarone the bro beariers thas tray sucas a st my lo the to ate.
 """
 
 from jax_setup import set_jax_flags_before_importing_jax
@@ -59,6 +42,7 @@ from fabricpc.nodes.transformer_v2 import create_deep_transformer
 from fabricpc.utils.data import CharDataLoader, BpeDataLoader
 import optax
 import time
+import os
 
 # Tuned on Tiny Shakespeare, BPE tokenizer (50k-sequence subset, val PPL ~1133).
 # NOTE: severe overfitting on this small corpus (train PPL ~85 vs test ~721),
@@ -67,17 +51,18 @@ import time
 # default, not a strong config; char-level remains recommended here. See Future
 # Work (regularization, larger BPE-suited datasets).
 BPE_DEFAULTS = {
-    "embed_dim": 128,
-    "num_heads": 4,
-    "mlp_dim": 512,
-    "depth": 4,
-    "seq_len": 64,
-    "batch_size": 32,
+    "embed_dim": 64,
+    "num_heads": 8,
+    "mlp_dim": 256,
+    "depth": 2,
+    "seq_len": 128,
+    "batch_size": 16,
     "num_epochs": 5,
-    "infer_steps": 23,
-    "lr": 1.676456563307537e-05,
-    "eta_infer": 0.06558512264378524,
-    "weight_init_std": 0.039890499730518045,
+    "infer_steps": 10,
+    "lr": 0.0001345863556572305,
+    "eta_infer": 0.013807634865926306,
+    "weight_init_std": 0.012956684480545929,
+    "dropout_rate": 0.17500000000000002,
 }
 
 # Tuned on Tiny Shakespeare, char tokenizer (two-phase search, val PPL 12.22).
@@ -94,6 +79,7 @@ CHAR_DEFAULTS = {
     "lr": 0.00012108621644524519,
     "eta_infer": 0.0174852165627398,
     "weight_init_std": 0.015166293102182283,
+    "dropout_rate": 0.0,
 }
 
 
@@ -170,6 +156,18 @@ def parse_args():
         default=None,
         help="Weight init std (default: tuned per --tokenizer)",
     )
+    parser.add_argument(
+        "--dropout_rate",
+        type=float,
+        default=None,
+        help="Residual-branch dropout rate for transformer v2 (default: tuned per --tokenizer)",
+    )
+    parser.add_argument(
+        "--max_train_samples",
+        type=int,
+        default=None,
+        help="Cap training sequences (e.g. 2000000) to bound a large BPE corpus",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument(
         "--tokenizer",
@@ -215,6 +213,7 @@ def main(args=None):
             batch_size=batch_size,
             shuffle=True,
             seed=args.seed,
+            max_samples=args.max_train_samples,
         )
         test_loader = BpeDataLoader(
             "test", seq_len=args.seq_len, batch_size=batch_size, shuffle=False
@@ -250,6 +249,7 @@ def main(args=None):
             latent_decay=0.0,
         ),
         weight_init={"type": "normal", "std": args.weight_init_std},
+        dropout_rate=args.dropout_rate,
     )
 
     # --- Train & Evaluate ---
@@ -282,6 +282,28 @@ def main(args=None):
             )
         return energy
 
+    # --- Per-epoch metric history for plotting ---
+    train_energy_hist = []   # PC only (backprop has no energy)
+    train_ppl_hist = []
+    test_ppl_hist = []
+    test_metrics_hist = []   # full dicts, so the final print reuses the last one
+
+    eval_fn = evaluate_autoregressive if use_pc else evaluate_backprop_autoregressive
+
+    def epoch_callback(
+        epoch_idx, cb_params, cb_structure, cb_config, cb_rng, *, energy=None, ce_loss=None
+    ):
+        if energy is not None:
+            train_energy_hist.append(float(energy))
+        if ce_loss is not None:
+            train_ppl_hist.append(float(jnp.exp(ce_loss)))
+        # Evaluate on the FULL test split with the current params.
+        m = eval_fn(cb_params, cb_structure, test_loader, train_config, cb_rng)
+        test_metrics_hist.append(m)
+        test_ppl_hist.append(float(m["perplexity"]))
+        print(f"  [epoch {epoch_idx + 1}] test perplexity: {m['perplexity']:.2f}")
+        return m["perplexity"]
+
     if use_pc:
         trained_params, _, _ = train_autoregressive(
             params,
@@ -292,6 +314,7 @@ def main(args=None):
             train_key,
             verbose=True,
             iter_callback=iter_callback,
+            epoch_callback=epoch_callback,
         )
     else:
         trained_params, _, _ = train_backprop_autoregressive(
@@ -302,25 +325,85 @@ def main(args=None):
             train_config,
             train_key,
             verbose=True,
+            epoch_callback=epoch_callback,
         )
 
     print(f"Training completed in {time.time() - start:.1f}s")
 
     # --- Evaluate ---
-    eval_start = time.time()
-    if use_pc:
-        metrics = evaluate_autoregressive(
-            trained_params, structure, test_loader, train_config, eval_key
-        )
-    else:
-        metrics = evaluate_backprop_autoregressive(
-            trained_params, structure, test_loader, train_config, eval_key
-        )
-    print(f"Evaluation completed in {time.time() - eval_start:.1f}s")
 
+    # eval_start = time.time()
+    # if use_pc:
+    #     metrics = evaluate_autoregressive(
+    #         trained_params, structure, test_loader, train_config, eval_key
+    #     )
+    # else:
+    #     metrics = evaluate_backprop_autoregressive(
+    #         trained_params, structure, test_loader, train_config, eval_key
+    #     )
+    # print(f"Evaluation completed in {time.time() - eval_start:.1f}s")
+
+    metrics = test_metrics_hist[-1]
     print(f"Test Accuracy:   {metrics['accuracy'] * 100:.2f}%")
     print(f"Test CE Loss:    {metrics['loss']:.4f}")
     print(f"Test Perplexity: {metrics['perplexity']:.2f}")
+
+    # --- Plots + history dump ---
+    import json
+    import matplotlib
+    matplotlib.use("Agg")  # headless
+    import matplotlib.pyplot as plt
+
+    plot_dir = "runs/plots"
+    os.makedirs(plot_dir, exist_ok=True)
+    tag = f"{args.mode}_{args.tokenizer}"
+    epochs = list(range(1, len(test_ppl_hist) + 1))
+
+    # Save raw history so PC/backprop can be re-plotted/combined without re-running
+    with open(os.path.join(plot_dir, f"history_{tag}.json"), "w") as fh:
+        json.dump(
+            {
+                "epochs": epochs,
+                "train_energy": train_energy_hist,
+                "train_ppl": train_ppl_hist,
+                "test_ppl": test_ppl_hist,
+            },
+            fh,
+            indent=2,
+        )
+
+    # Plot 1a: training perplexity
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    ax.plot(epochs, train_ppl_hist, "o-", color="tab:blue")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Train Perplexity")
+    ax.set_title(f"Train Perplexity ({tag})")
+    fig.tight_layout()
+    fig.savefig(os.path.join(plot_dir, f"train_ppl_{tag}.png"), dpi=120)
+    plt.close(fig)
+
+    # Plot 1b: training energy (PC only)
+    if train_energy_hist:
+        fig, ax = plt.subplots(figsize=(7, 4.5))
+        ax.plot(epochs, train_energy_hist, "s--", color="tab:red")
+        ax.set_xlabel("Epoch")
+        ax.set_ylabel("Train Energy")
+        ax.set_title(f"Train Energy ({tag})")
+        fig.tight_layout()
+        fig.savefig(os.path.join(plot_dir, f"train_energy_{tag}.png"), dpi=120)
+        plt.close(fig)
+
+    # Plot 2: test perplexity vs epoch
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    ax.plot(epochs, test_ppl_hist, "o-", color="tab:green")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Test Perplexity")
+    ax.set_title(f"Test Perplexity ({tag})")
+    fig.tight_layout()
+    fig.savefig(os.path.join(plot_dir, f"test_{tag}.png"), dpi=120)
+    plt.close(fig)
+
+    print(f"Saved plots + history to {plot_dir}/ (tag: {tag})")
 
     # --- Text Generation ---
     gen_key = jax.random.PRNGKey(99)
