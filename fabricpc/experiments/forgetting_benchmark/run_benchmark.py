@@ -58,6 +58,7 @@ class BenchmarkConfig:
     output_dir: str = "results/forgetting_baseline"
     seed: int = 42
     data_dir: str = "data/forgetting_benchmark"
+    preprocessing_profile: str = "ascii_v1"
 
     @classmethod
     def from_value(cls, value: "BenchmarkConfig | dict[str, Any]") -> "BenchmarkConfig":
@@ -166,6 +167,7 @@ def run_full_benchmark(
             seed=config.seed,
             max_samples_per_task=config.max_samples,
             max_chars_per_task=config.max_chars_per_task,
+            preprocessing_profile=config.preprocessing_profile,
         )
     if model_factory is None:
         model_factory = _model_factory(config, benchmark.vocab_size)
@@ -190,12 +192,17 @@ def run_full_benchmark(
     )
     if hasattr(benchmark, "tokenizer"):
         benchmark.tokenizer.save(output_dir / "character_tokenizer.json")
+    if hasattr(benchmark, "preprocessing_manifest"):
+        export_results_json(
+            benchmark.preprocessing_manifest, output_dir / "preprocessing_manifest.json"
+        )
 
     summary = {
         "config": asdict(config),
         "num_tasks": len(benchmark),
         "tasks": task_names,
         "vocab_size": benchmark.vocab_size,
+        "preprocessing": getattr(benchmark, "preprocessing_manifest", None),
         "total_time": sequential.total_time,
         "bwt": forgetting.bwt,
         "average_forgetting": forgetting.average_forgetting,
@@ -251,6 +258,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", default="results/forgetting_baseline")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--data-dir", default="data/forgetting_benchmark")
+    parser.add_argument("--preprocessing-profile", default="ascii_v1")
     return parser.parse_args()
 
 

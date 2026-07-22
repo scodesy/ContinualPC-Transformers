@@ -8,10 +8,12 @@ import numpy as np
 import pytest
 
 from fabricpc.experiments.forgetting_benchmark.benchmark import (
+    ASCII_VOCAB_SIZE,
     CharacterTokenizer,
     SequentialBenchmark,
     TASK_REGISTRY,
     TextTaskDataset,
+    preprocess_ascii_text,
 )
 
 
@@ -20,15 +22,67 @@ def test_character_tokenizer_roundtrips_known_characters():
     tokenizer.train(["To be, or not to be!\n"])
 
     assert tokenizer.decode(tokenizer.encode("To be!\n")) == "To be!\n"
-    assert tokenizer.get_vocab_size() == len(set("To be, or not to be!\n")) + 2
+    assert tokenizer.get_vocab_size() == ASCII_VOCAB_SIZE
 
 
 def test_character_tokenizer_uses_unknown_token_for_test_only_character():
     tokenizer = CharacterTokenizer()
     tokenizer.train(["abc"])
 
-    assert tokenizer.encode("az")[-1] == tokenizer.token_to_idx["<unk>"]
-    assert tokenizer.decode(tokenizer.encode("az")) == "a�"
+    assert tokenizer.encode("a漢")[-1] == tokenizer.token_to_idx["<unk>"]
+    assert tokenizer.decode(tokenizer.encode("a漢")) == "a�"
+
+
+def test_preprocess_ascii_text_normalizes_unicode_and_removes_artifacts():
+    cleaned, report = preprocess_ascii_text(
+        "\u201cCaf\u00e9\u201d\u2014\ufb01anc\u00e9\u2026\r\nMojibake: \u00e2\u20ac\u2122 \u6771\u4eac\x00"
+    )
+
+    assert cleaned == "\"Cafe\"-fiance...\nMojibake: '"
+    assert all(ord(character) < 128 for character in cleaned)
+    assert report["normalization"] == "ascii_v1"
+    assert report["non_ascii_input_characters"] == 12
+    assert report["output_characters"] == len(cleaned)
+    assert preprocess_ascii_text("\u0153uvre")[0] == "oeuvre"
+
+
+def test_sequential_benchmark_writes_versioned_cleaned_cache(tmp_path, monkeypatch):
+    fixture = {"train": "Caf\u00e9 \u6771\u4eac", "test": "\u201cTest\u201d"}
+
+    def load_fixture(_data_dir, _max_chars):
+        return fixture["train"], fixture["test"]
+
+    monkeypatch.setitem(TASK_REGISTRY, "fixture", load_fixture)
+    benchmark = SequentialBenchmark(
+        ["fixture"], data_dir=str(tmp_path), max_chars_per_task=20
+    )
+
+    assert benchmark.vocab_size == ASCII_VOCAB_SIZE
+    assert benchmark.preprocessing_manifest["profile"] == "ascii_v1"
+    artifact_dir = tmp_path / benchmark.preprocessing_manifest["tasks"]["fixture"][
+        "artifact_dir"
+    ]
+    assert (artifact_dir / "first_20_chars_train.txt").read_text(encoding="utf-8") == "Cafe"
+    assert (artifact_dir / "first_20_chars_test.txt").read_text(encoding="utf-8") == '"Test"'
+    first_report = benchmark.preprocessing_manifest["tasks"]["fixture"]["artifacts"]
+
+    cached = SequentialBenchmark(["fixture"], data_dir=str(tmp_path), max_chars_per_task=20)
+    assert cached.preprocessing_manifest["tasks"]["fixture"]["cache_hit"] is True
+    assert cached.preprocessing_manifest["tasks"]["fixture"]["artifacts"] == first_report
+
+    (artifact_dir / "first_20_chars_train.txt").write_text("corrupted")
+    repaired = SequentialBenchmark(
+        ["fixture"], data_dir=str(tmp_path), max_chars_per_task=20
+    )
+    assert repaired.preprocessing_manifest["tasks"]["fixture"]["cache_hit"] is False
+    assert (artifact_dir / "first_20_chars_train.txt").read_text() == "Cafe"
+
+    fixture["train"] = "na\u00efve"
+    refreshed = SequentialBenchmark(
+        ["fixture"], data_dir=str(tmp_path), max_chars_per_task=20
+    )
+    assert refreshed.preprocessing_manifest["tasks"]["fixture"]["cache_hit"] is False
+    assert refreshed._train_texts["fixture"] == "naive"
 
 
 def test_text_loader_yields_shifted_integer_batches():
