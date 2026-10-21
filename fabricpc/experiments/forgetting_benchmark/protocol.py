@@ -44,6 +44,28 @@ class Direction(str, Enum):
         return 1 if self is Direction.HIGHER_IS_BETTER else -1
 
 
+def validate_task_names(task_names: object) -> None:
+    """Check that task names are a non-empty tuple of unique, clean strings.
+
+    Shared by every class that holds task names, so the rules cannot drift.
+    """
+    if not isinstance(task_names, tuple):
+        raise TypeError(
+            "task_names must be a tuple of strings, e.g. ('A', 'B', 'C'); "
+            f"got {type(task_names).__name__}."
+        )
+    if len(task_names) == 0:
+        raise ValueError("A benchmark needs at least one task.")
+    for name in task_names:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Task names must be non-empty strings, got {name!r}.")
+        if name != name.strip():
+            raise ValueError(f"Task name {name!r} has leading or trailing whitespace.")
+    duplicates = sorted({name for name in task_names if task_names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"Task names must be unique; duplicated: {duplicates}.")
+
+
 @dataclass(frozen=True)
 class BenchmarkProtocol:
     """Immutable description of one sequential-learning benchmark.
@@ -73,25 +95,7 @@ class BenchmarkProtocol:
         self._validate_optimizer_policy()
 
     def _validate_tasks(self) -> None:
-        if not isinstance(self.task_names, tuple):
-            raise TypeError(
-                "task_names must be a tuple of strings, e.g. ('A', 'B', 'C'); "
-                f"got {type(self.task_names).__name__}."
-            )
-        if len(self.task_names) == 0:
-            raise ValueError("A benchmark needs at least one task.")
-        for name in self.task_names:
-            if not isinstance(name, str) or not name.strip():
-                raise ValueError(f"Task names must be non-empty strings, got {name!r}.")
-            if name != name.strip():
-                raise ValueError(
-                    f"Task name {name!r} has leading or trailing whitespace."
-                )
-        duplicates = sorted(
-            {name for name in self.task_names if self.task_names.count(name) > 1}
-        )
-        if duplicates:
-            raise ValueError(f"Task names must be unique; duplicated: {duplicates}.")
+        validate_task_names(self.task_names)
 
     def _validate_metric(self) -> None:
         if not isinstance(self.metric_name, str) or not self.metric_name.strip():
