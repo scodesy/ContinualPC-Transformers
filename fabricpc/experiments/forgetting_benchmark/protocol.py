@@ -21,11 +21,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Set, Tuple
 
 OPTIMIZER_RESET_EACH_TASK = "reset_each_task"
 OPTIMIZER_CARRY_ACROSS_TASKS = "carry_across_tasks"
 SUPPORTED_OPTIMIZER_POLICIES = (OPTIMIZER_RESET_EACH_TASK,)
+
+_PROTOCOL_KEYS = {
+    "task_names",
+    "num_tasks",
+    "metric_name",
+    "metric_direction",
+    "measure_forward_transfer",
+    "optimizer_state_policy",
+}
 
 
 class Direction(str, Enum):
@@ -42,6 +51,22 @@ class Direction(str, Enum):
         "higher is better", which is how the Task 1 formulas are written.
         """
         return 1 if self is Direction.HIGHER_IS_BETTER else -1
+
+
+def require_exact_keys(data: object, expected: Set[str], what: str) -> None:
+    """Check that ``data`` is a dict with exactly the ``expected`` keys.
+
+    Used when loading saved data: a missing or unexpected key is reported with
+    its name instead of surfacing later as a confusing error.
+    """
+    if not isinstance(data, dict):
+        raise TypeError(f"{what} must be a dict, got {type(data).__name__}.")
+    missing = sorted(expected - set(data), key=str)
+    unexpected = sorted(set(data) - expected, key=str)
+    if missing or unexpected:
+        raise ValueError(
+            f"{what} has the wrong keys: missing {missing}, unexpected {unexpected}."
+        )
 
 
 def validate_task_names(task_names: object) -> None:
@@ -182,6 +207,40 @@ class BenchmarkProtocol:
             "measure_forward_transfer": self.measure_forward_transfer,
             "optimizer_state_policy": self.optimizer_state_policy,
         }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> BenchmarkProtocol:
+        """Rebuild a protocol from :meth:`to_dict` output (for example a JSON file).
+
+        The keys must match exactly, every value is validated by the normal
+        constructor, and the derived ``num_tasks`` must agree with the names.
+        """
+        require_exact_keys(data, _PROTOCOL_KEYS, "protocol")
+        task_names = data["task_names"]
+        if not isinstance(task_names, (list, tuple)):
+            raise TypeError(
+                f"task_names must be a list, got {type(task_names).__name__}."
+            )
+        try:
+            direction = Direction(data["metric_direction"])
+        except ValueError:
+            raise ValueError(
+                f"Unknown metric_direction {data['metric_direction']!r}; "
+                f"expected one of {[d.value for d in Direction]}."
+            ) from None
+        protocol = cls(
+            task_names=tuple(task_names),
+            metric_name=data["metric_name"],
+            metric_direction=direction,
+            measure_forward_transfer=data["measure_forward_transfer"],
+            optimizer_state_policy=data["optimizer_state_policy"],
+        )
+        if data["num_tasks"] != protocol.num_tasks:
+            raise ValueError(
+                f"num_tasks is {data['num_tasks']!r} but task_names has "
+                f"{protocol.num_tasks} entries."
+            )
+        return protocol
 
     def _check_stage(self, stage: int) -> None:
         # bool is a subclass of int, so True would otherwise act like stage 1.

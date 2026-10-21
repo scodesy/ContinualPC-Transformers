@@ -22,6 +22,30 @@ One store holds one metric: the one configured in the protocol (name and
 direction). Observations carry no metric name, so scores for different metrics
 (for example accuracy and loss from the same evaluation) belong in separate
 stores, each built from its own protocol.
+
+Observation contract (schema version 1)
+---------------------------------------
+The metrics, exporters, CLI and any future plots all depend on exactly this:
+
+* Fields: ``phase`` ("baseline", "pre_task" or "post_task"), ``stage`` (int >= 0),
+  ``task_name`` (str) and ``value`` (float).
+* ``stage`` is the number of tasks trained when the score was taken; it is 0
+  only for the baseline.
+* ``value`` is the raw metric value as the evaluation returned it. Direction
+  scaling happens only inside the metrics code and is never stored.
+* A score that was not measured is simply absent from the observation list. It
+  is never stored as 0, NaN or null. "Missing" appears only in derived views:
+  ``None`` in the matrix, blank in CSV.
+* Every stored observation is a cell the protocol schedules, and each cell holds
+  at most one value.
+* The serialized form (``to_dict`` / ``from_dict``) carries ``schema_version``,
+  and a reader rejects versions it does not know. Reloading re-validates every
+  observation, so a saved run can be re-scored or plotted without retraining.
+
+Rules for consumers: read scores only through the public API (``observations``,
+``performance_matrix()``, ``baseline_scores()``, ``pre_task_scores()``), never
+from private attributes, and never keep a separately derived copy of the matrix.
+A change to this contract means a new schema version.
 """
 
 from __future__ import annotations
@@ -30,12 +54,18 @@ import math
 import numbers
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 from fabricpc.experiments.forgetting_benchmark.protocol import (
     BenchmarkProtocol,
+    require_exact_keys,
     validate_task_names,
 )
+
+OBSERVATION_SCHEMA_VERSION = 1
+
+_OBSERVATION_KEYS = {"phase", "stage", "task_name", "value"}
+_STORE_KEYS = {"schema_version", "protocol", "observations"}
 
 
 class Phase(str, Enum):
@@ -98,6 +128,30 @@ class Observation:
                 f"value must be a finite float, got {self.value!r}; "
                 "ObservationStore.record converts numbers for you."
             )
+
+    def to_dict(self) -> Dict[str, Any]:
+        """JSON-friendly form: plain strings, ints and floats only."""
+        return {
+            "phase": self.phase.value,
+            "stage": self.stage,
+            "task_name": self.task_name,
+            "value": self.value,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> Observation:
+        """Rebuild an observation from :meth:`to_dict` output, validating it."""
+        require_exact_keys(data, _OBSERVATION_KEYS, "observation")
+        try:
+            phase = Phase(data["phase"])
+        except ValueError:
+            raise ValueError(
+                f"Unknown phase {data['phase']!r}; "
+                f"expected one of {[p.value for p in Phase]}."
+            ) from None
+        return cls(
+            phase, data["stage"], data["task_name"], _as_finite_float(data["value"])
+        )
 
 
 @dataclass(frozen=True)
@@ -180,6 +234,63 @@ class ObservationStore:
     def __init__(self, protocol: BenchmarkProtocol) -> None:
         self._protocol = protocol
         self._values: Dict[Tuple[Phase, int, str], float] = {}
+
+    @classmethod
+    def from_observations(
+        cls, protocol: BenchmarkProtocol, observations: Iterable[Observation]
+    ) -> ObservationStore:
+        """Build a store by recording each observation, so all rules apply."""
+        store = cls(protocol)
+        for observation in observations:
+            if not isinstance(observation, Observation):
+                raise TypeError(
+                    f"expected Observation, got {type(observation).__name__}."
+                )
+            store.record(
+                observation.phase,
+                observation.stage,
+                observation.task_name,
+                observation.value,
+            )
+        return store
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> ObservationStore:
+        """Rebuild a store from :meth:`to_dict` output (for example a JSON file).
+
+        Nothing is trusted: the keys, the schema version, the protocol and every
+        observation are validated, and an observation that is not scheduled or
+        that conflicts with another is rejected.
+        """
+        require_exact_keys(data, _STORE_KEYS, "observation store")
+        version = data["schema_version"]
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version != OBSERVATION_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                f"Unsupported schema_version {version!r}; "
+                f"this code reads version {OBSERVATION_SCHEMA_VERSION}."
+            )
+        raw = data["observations"]
+        if not isinstance(raw, list):
+            raise TypeError(
+                f"observations must be a list of dicts, got {type(raw).__name__}."
+            )
+        protocol = BenchmarkProtocol.from_dict(data["protocol"])
+        return cls.from_observations(protocol, [Observation.from_dict(o) for o in raw])
+
+    def to_dict(self) -> Dict[str, Any]:
+        """JSON-friendly form: schema version, protocol and every observation.
+
+        Unmeasured cells are not listed; they stay absent, never 0 or null.
+        """
+        return {
+            "schema_version": OBSERVATION_SCHEMA_VERSION,
+            "protocol": self._protocol.to_dict(),
+            "observations": [o.to_dict() for o in self.observations],
+        }
 
     @property
     def protocol(self) -> BenchmarkProtocol:
