@@ -69,6 +69,7 @@ class BenchmarkProtocol:
     def __post_init__(self) -> None:
         self._validate_tasks()
         self._validate_metric()
+        self._validate_forward_transfer_flag()
         self._validate_optimizer_policy()
 
     def _validate_tasks(self) -> None:
@@ -97,11 +98,25 @@ class BenchmarkProtocol:
             raise ValueError(
                 f"metric_name must be a non-empty string, got {self.metric_name!r}."
             )
+        if self.metric_name != self.metric_name.strip():
+            raise ValueError(
+                f"metric_name {self.metric_name!r} has leading or trailing whitespace."
+            )
         if not isinstance(self.metric_direction, Direction):
             raise TypeError(
                 "metric_direction must be a Direction, e.g. "
                 "Direction.HIGHER_IS_BETTER; "
                 f"got {self.metric_direction!r}."
+            )
+
+    def _validate_forward_transfer_flag(self) -> None:
+        # Strings such as "false" are truthy, so a non-bool would silently
+        # switch forward-transfer measurement on.
+        if not isinstance(self.measure_forward_transfer, bool):
+            raise TypeError(
+                "measure_forward_transfer must be True or False, got "
+                f"{self.measure_forward_transfer!r} "
+                f"({type(self.measure_forward_transfer).__name__})."
             )
 
     def _validate_optimizer_policy(self) -> None:
@@ -165,6 +180,11 @@ class BenchmarkProtocol:
         }
 
     def _check_stage(self, stage: int) -> None:
+        # bool is a subclass of int, so True would otherwise act like stage 1.
+        if isinstance(stage, bool) or not isinstance(stage, int):
+            raise TypeError(
+                f"stage must be an int, got {stage!r} ({type(stage).__name__})."
+            )
         if not 1 <= stage <= self.num_tasks:
             raise ValueError(
                 f"stage must be between 1 and {self.num_tasks}, got {stage}."

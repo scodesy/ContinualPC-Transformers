@@ -67,6 +67,16 @@ class TestValidation:
         with pytest.raises(ValueError, match="metric_name"):
             make_protocol(metric_name=bad_metric)
 
+    @pytest.mark.parametrize("bad_metric", [" accuracy", "accuracy ", " accuracy "])
+    def test_metric_name_with_surrounding_whitespace_rejected(self, bad_metric):
+        with pytest.raises(ValueError, match="whitespace"):
+            make_protocol(metric_name=bad_metric)
+
+    @pytest.mark.parametrize("bad_flag", ["false", "true", "", 1, 0, None])
+    def test_non_bool_forward_transfer_flag_rejected(self, bad_flag):
+        with pytest.raises(TypeError, match="measure_forward_transfer"):
+            make_protocol(measure_forward_transfer=bad_flag)
+
     def test_string_direction_rejected(self):
         with pytest.raises(TypeError, match="Direction"):
             make_protocol(metric_direction="higher_is_better")
@@ -137,6 +147,16 @@ class TestStageBounds:
             protocol.tasks_evaluated_after(stage)
         with pytest.raises(ValueError, match="between 1 and 3"):
             protocol.tasks_evaluated_before(stage)
+
+
+class TestStageType:
+    @pytest.mark.parametrize("bad_stage", [True, False, 1.5, 2.0, "1", None])
+    def test_non_int_stage_rejected(self, bad_stage):
+        protocol = make_protocol(measure_forward_transfer=True)
+        with pytest.raises(TypeError, match="stage must be an int"):
+            protocol.tasks_evaluated_after(bad_stage)
+        with pytest.raises(TypeError, match="stage must be an int"):
+            protocol.tasks_evaluated_before(bad_stage)
 
 
 def test_to_dict_records_the_protocol():
