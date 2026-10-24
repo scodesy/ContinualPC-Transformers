@@ -3,6 +3,8 @@ evaluation functions so no model or dataset is needed."""
 
 import inspect
 import json
+import sys
+import types
 import zlib
 
 import pytest
@@ -65,6 +67,19 @@ def trained_count(params):
     return sum(1 for p in params if isinstance(p, str) and p.endswith("-train"))
 
 
+class FalsyCallable:
+    """A callable whose truth value is False, like an object with __len__ == 0."""
+
+    def __init__(self, fn):
+        self._fn = fn
+
+    def __call__(self, *args, **kwargs):
+        return self._fn(*args, **kwargs)
+
+    def __bool__(self):
+        return False
+
+
 class Spy:
     """Stands in for train_autoregressive / evaluate_autoregressive."""
 
@@ -125,7 +140,7 @@ def make_tasks(names=("A", "B", "C"), **eval_attrs):
 
 
 def make_adapter(spy=None, tasks=None, **overrides):
-    spy = spy or Spy()
+    spy = Spy() if spy is None else spy
     kwargs = dict(
         structure=STRUCTURE,
         optimizer=OPTIMIZER,
@@ -452,6 +467,48 @@ class TestRealDependencies:
         assert adapter._eval_fn is module.evaluate_autoregressive
 
 
+class TestDefaultFunctions:
+    """A custom function is used as given, and only a missing one gets the default."""
+
+    def fake_training_module(self, monkeypatch):
+        module = types.ModuleType("fabricpc.training.train_autoregressive")
+        module.train_autoregressive = lambda *args, **kwargs: "default train"
+        module.evaluate_autoregressive = lambda *args, **kwargs: "default eval"
+        monkeypatch.setitem(
+            sys.modules, "fabricpc.training.train_autoregressive", module
+        )
+        return module
+
+    def build(self, **fns):
+        return AutoregressiveAdapter(
+            STRUCTURE,
+            OPTIMIZER,
+            make_tasks(),
+            {"num_epochs": 1},
+            metric_key="perplexity",
+            rng_key="base",
+            fold_in=fake_fold_in,
+            **fns,
+        )
+
+    def test_missing_functions_default_to_the_fabricpc_ones(self, monkeypatch):
+        module = self.fake_training_module(monkeypatch)
+        adapter = self.build()
+        assert adapter._train_fn is module.train_autoregressive
+        assert adapter._eval_fn is module.evaluate_autoregressive
+
+    def test_a_falsy_custom_function_is_not_replaced_by_the_default(self, monkeypatch):
+        module = self.fake_training_module(monkeypatch)
+        custom_train = FalsyCallable(Spy().train_fn)
+        adapter = self.build(train_fn=custom_train)
+        assert adapter._train_fn is custom_train
+        assert adapter._eval_fn is module.evaluate_autoregressive
+        custom_eval = FalsyCallable(Spy().eval_fn)
+        adapter = self.build(eval_fn=custom_eval)
+        assert adapter._eval_fn is custom_eval
+        assert adapter._train_fn is module.train_autoregressive
+
+
 class TestRunAutoregressiveBenchmark:
     def protocol(self, **overrides):
         kwargs = dict(
@@ -558,6 +615,36 @@ class TestRunAutoregressiveBenchmark:
         protocol = self.protocol(metric_name="f1", metric_direction=HIGHER)
         result = run_autoregressive_benchmark(protocol, adapter, ())
         assert result.metrics.final_average_performance.value == pytest.approx(0.7)
+
+    @pytest.mark.parametrize(
+        "bad_metadata", [[], "", 0, False, (), set(), "abc", [("seed", 1)]]
+    )
+    def test_invalid_metadata_is_rejected_before_training_even_when_empty(
+        self, bad_metadata
+    ):
+        spy = Spy(table=PERPLEXITY)
+        adapter, _ = make_adapter(spy=spy)
+        with pytest.raises(TypeError, match="metadata must be a mapping"):
+            run_autoregressive_benchmark(self.protocol(), adapter, (), bad_metadata)
+        assert spy.train_calls == []
+        assert spy.eval_calls == []
+
+    @pytest.mark.parametrize("no_metadata", [None, {}])
+    def test_no_metadata_or_an_empty_mapping_is_fine(self, no_metadata):
+        spy = Spy(table=PERPLEXITY)
+        adapter, _ = make_adapter(spy=spy)
+        result = run_autoregressive_benchmark(self.protocol(), adapter, (), no_metadata)
+        assert set(result.metadata) == {"adapter"}
+
+    def test_any_mapping_is_accepted_and_the_callers_metadata_is_not_modified(self):
+        original = {"seed": 1}
+        spy = Spy(table=PERPLEXITY)
+        adapter, _ = make_adapter(spy=spy)
+        result = run_autoregressive_benchmark(
+            self.protocol(), adapter, (), types.MappingProxyType(original)
+        )
+        assert result.metadata["seed"] == 1
+        assert original == {"seed": 1}
 
     def test_reserved_metadata_key_rejected(self):
         adapter, _ = make_adapter()

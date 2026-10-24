@@ -14,8 +14,13 @@ that inject fake training functions) work without them.
   relies on ``train_autoregressive`` initializing its optimizer state at the
   start of each call. As a consequence, learning-rate schedules also restart
   for every task.
-* Each task has a fixed held-out evaluation loader. A loader that shuffles is
-  rejected, because every evaluation of a task must see the same data.
+* Each task has a held-out evaluation loader that must yield the same batches
+  in the same order on every pass, so every evaluation of a task sees the same
+  data. The adapter can only check what a loader declares: one that sets
+  ``shuffle=True`` is rejected, and one with no ``shuffle`` attribute is accepted
+  on trust. It cannot verify determinism (for example randomness inside a custom
+  loader), so providing a deterministic evaluation loader is the caller's
+  responsibility.
 * A loader with no batches is rejected up front, and so is an evaluation result
   that processed no batches: ``evaluate_autoregressive`` would report loss 0 and
   perplexity 1.0 for it, which looks like a perfect model.
@@ -71,8 +76,10 @@ class TaskData:
 
     Attributes:
         train_loader: Yields training batches for this task.
-        eval_loader: Yields the fixed held-out evaluation batches for this task.
-            It must not shuffle.
+        eval_loader: Yields the held-out evaluation batches for this task. It
+            must yield the same batches in the same order on every pass. The
+            adapter rejects ``shuffle=True`` but cannot verify this for a
+            loader that does not declare ``shuffle``.
     """
 
     train_loader: Any
@@ -86,7 +93,8 @@ class AutoregressiveAdapter:
         structure: The graph structure the model was built with.
         optimizer: An optax optimizer, reused for every task (state is reset by
             ``train_autoregressive`` at the start of each call).
-        tasks: Task name -> :class:`TaskData`.
+        tasks: Task name -> :class:`TaskData` (see there for what is expected
+            of the evaluation loader).
         train_config: Passed to ``train_autoregressive``; must contain
             ``num_epochs``.
         metric_key: Which entry of the evaluation result to record, e.g.
@@ -155,8 +163,10 @@ class AutoregressiveAdapter:
                 train_autoregressive,
             )
 
-            train_fn = train_fn or train_autoregressive
-            eval_fn = eval_fn or evaluate_autoregressive
+            if train_fn is None:
+                train_fn = train_autoregressive
+            if eval_fn is None:
+                eval_fn = evaluate_autoregressive
         if fold_in is None:
             import jax
 
@@ -219,7 +229,7 @@ class AutoregressiveAdapter:
         return trained_params
 
     def evaluate(self, params: Any, task_name: str) -> float:
-        """Score ``params`` on the task's fixed evaluation data."""
+        """Score ``params`` on the task's evaluation data."""
         data = self._data(task_name)
         key = self._fold_in(self._eval_key, _stable_task_id(task_name))
         metrics = self._eval_fn(
@@ -290,7 +300,12 @@ def run_autoregressive_benchmark(
             f"metric {protocol.metric_name!r} is {expected.value} but the "
             f"protocol says {protocol.metric_direction.value}."
         )
-    combined = dict(metadata) if metadata else {}
+    if metadata is None:
+        combined: Dict[str, Any] = {}
+    elif not isinstance(metadata, Mapping):
+        raise TypeError(f"metadata must be a mapping, got {type(metadata).__name__}.")
+    else:
+        combined = dict(metadata)
     if "adapter" in combined:
         raise ValueError("metadata must not use the reserved key 'adapter'.")
     combined["adapter"] = adapter.describe()
