@@ -819,6 +819,7 @@ class TestExport:
         self, tmp_path, monkeypatch
     ):
         (tmp_path / "result.json").write_text("old")
+        (tmp_path / "observations.csv").write_text("old")
 
         def boom(src, dst):
             raise OSError("disk full")
@@ -826,8 +827,42 @@ class TestExport:
         monkeypatch.setattr(reporting.os, "replace", boom)
         with pytest.raises(OSError, match="disk full"):
             export_result(make_result(), tmp_path, overwrite=True)
-        assert (tmp_path / "result.json").read_text() == "old"
+        # The file being written is untouched, and no temporary file is left.
+        assert (tmp_path / "observations.csv").read_text() == "old"
         assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+        # The old result.json was removed up front, so it cannot claim success.
+        assert not (tmp_path / "result.json").exists()
+
+    def test_failed_overwrite_does_not_leave_a_stale_result_json(
+        self, tmp_path, monkeypatch
+    ):
+        # An old export exists; a later file write fails during the overwrite.
+        export_result(make_result(), tmp_path)
+        other = make_result(scores={**TASK1_SCORES, (3, "A"): 0.10})
+        real = reporting._atomic_write_text
+
+        def fail_on_metrics(path, text):
+            if path.name == "metrics.csv":
+                raise OSError("disk full")
+            real(path, text)
+
+        monkeypatch.setattr(reporting, "_atomic_write_text", fail_on_metrics)
+        with pytest.raises(OSError, match="disk full"):
+            export_result(other, tmp_path, overwrite=True)
+        # result.json must be absent: its presence would claim a finished export.
+        assert not (tmp_path / "result.json").exists()
+        # The CSV written before the failure is the new one, which is why the
+        # old result.json had to go.
+        assert parse_csv((tmp_path / "observations.csv").read_text())[0][0] == "phase"
+        assert (
+            reporting.render_observations_csv(other)
+            == (tmp_path / "observations.csv").read_text()
+        )
+
+    def test_overwrite_with_no_previous_result_json_still_works(self, tmp_path):
+        (tmp_path / "metrics.csv").write_text("old")
+        export_result(make_result(), tmp_path, overwrite=True)
+        assert (tmp_path / "result.json").is_file()
 
     def test_files_are_world_readable(self, tmp_path):
         paths = export_result(make_result(), tmp_path)

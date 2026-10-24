@@ -51,6 +51,12 @@ Files written by :func:`export_result` (all in one directory):
 Writes are atomic per file (temporary file, then rename), all text is rendered
 before the first file is written, and existing files are never overwritten
 unless ``overwrite=True``.
+
+The "``result.json`` means finished" rule also holds when overwriting: an old
+``result.json`` is deleted before any file is replaced. If the export then
+fails part-way, ``result.json`` is absent, so a half-updated folder is never
+mistaken for a complete export. The price is that a failed overwrite loses the
+previous ``result.json``.
 """
 
 from __future__ import annotations
@@ -448,7 +454,9 @@ def export_result(
         result: The result to export.
         directory: Target folder; created if missing.
         overwrite: If False (default), refuse when any target file already
-            exists, before writing anything.
+            exists, before writing anything. If True, an existing
+            ``result.json`` is removed first, so that if the export fails
+            part-way the folder has no ``result.json`` rather than a stale one.
 
     Returns:
         The written paths, keyed by ``observations_csv``,
@@ -489,6 +497,9 @@ def export_result(
         )
 
     folder.mkdir(parents=True, exist_ok=True)
+    # A leftover result.json from an earlier export would claim this export
+    # finished even if a later write fails, so remove it before replacing anything.
+    files["result_json"][0].unlink(missing_ok=True)
     for path, text in files.values():
         _atomic_write_text(path, text)
     return {key: path for key, (path, _) in files.items()}
