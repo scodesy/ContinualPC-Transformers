@@ -1,0 +1,182 @@
+{
+  "schema_version": 1,
+  "observation_schema_version": 1,
+  "protocol": {
+    "task_names": [
+      "A",
+      "B",
+      "C"
+    ],
+    "num_tasks": 3,
+    "metric_name": "accuracy",
+    "metric_direction": "higher_is_better",
+    "measure_forward_transfer": true,
+    "optimizer_state_policy": "reset_each_task"
+  },
+  "metadata": {
+    "seed": 0,
+    "model_init": "fake scores table (no model)",
+    "training": {
+      "epochs": 1,
+      "note": "Task 1 worked example"
+    }
+  },
+  "observations": [
+    {
+      "phase": "baseline",
+      "stage": 0,
+      "task_name": "B",
+      "value": 0.4
+    },
+    {
+      "phase": "baseline",
+      "stage": 0,
+      "task_name": "C",
+      "value": 0.35
+    },
+    {
+      "phase": "post_task",
+      "stage": 1,
+      "task_name": "A",
+      "value": 0.8
+    },
+    {
+      "phase": "pre_task",
+      "stage": 1,
+      "task_name": "B",
+      "value": 0.45
+    },
+    {
+      "phase": "post_task",
+      "stage": 2,
+      "task_name": "A",
+      "value": 0.75
+    },
+    {
+      "phase": "post_task",
+      "stage": 2,
+      "task_name": "B",
+      "value": 0.85
+    },
+    {
+      "phase": "pre_task",
+      "stage": 2,
+      "task_name": "C",
+      "value": 0.42
+    },
+    {
+      "phase": "post_task",
+      "stage": 3,
+      "task_name": "A",
+      "value": 0.6
+    },
+    {
+      "phase": "post_task",
+      "stage": 3,
+      "task_name": "B",
+      "value": 0.78
+    },
+    {
+      "phase": "post_task",
+      "stage": 3,
+      "task_name": "C",
+      "value": 0.9
+    }
+  ],
+  "derived": {
+    "performance_matrix": {
+      "task_names": [
+        "A",
+        "B",
+        "C"
+      ],
+      "rows": [
+        [
+          0.8,
+          null,
+          null
+        ],
+        [
+          0.75,
+          0.85,
+          null
+        ],
+        [
+          0.6,
+          0.78,
+          0.9
+        ]
+      ]
+    },
+    "baseline_scores": {
+      "B": 0.4,
+      "C": 0.35
+    },
+    "pre_task_scores": {
+      "B": 0.45,
+      "C": 0.42
+    },
+    "metrics": {
+      "metric_name": "accuracy",
+      "metric_direction": "higher_is_better",
+      "metrics": [
+        {
+          "name": "forgetting",
+          "task_name": "A",
+          "status": "available",
+          "value": 0.20000000000000007,
+          "reason": null,
+          "space": "normalized"
+        },
+        {
+          "name": "forgetting",
+          "task_name": "B",
+          "status": "available",
+          "value": 0.06999999999999995,
+          "reason": null,
+          "space": "normalized"
+        },
+        {
+          "name": "average_forgetting",
+          "task_name": null,
+          "status": "available",
+          "value": 0.135,
+          "reason": null,
+          "space": "normalized"
+        },
+        {
+          "name": "final_average_performance",
+          "task_name": null,
+          "status": "available",
+          "value": 0.7600000000000001,
+          "reason": null,
+          "space": "raw"
+        },
+        {
+          "name": "acc",
+          "task_name": null,
+          "status": "available",
+          "value": 0.7600000000000001,
+          "reason": null,
+          "space": "raw"
+        },
+        {
+          "name": "backward_transfer",
+          "task_name": null,
+          "status": "available",
+          "value": -0.135,
+          "reason": null,
+          "space": "normalized"
+        },
+        {
+          "name": "forward_transfer",
+          "task_name": null,
+          "status": "available",
+          "value": 0.06,
+          "reason": null,
+          "space": "normalized"
+        }
+      ]
+    }
+  }
+}
