@@ -18,6 +18,7 @@ Step-by-step guides for building and training predictive coding networks.
 - [Optimizers](07_optimizers.md) — Optax integration, chaining transforms, and natural gradients
 - [Training and Evaluation](08_training_and_evaluation.md) — Training loops, evaluation, callbacks, and multi-GPU
 - [Experiment Tracking](09_experiment_tracking.md) — Monitoring training with Aim dashboards
+- [Continual Forgetting Benchmark](17_continual_forgetting_benchmark.md) — Measure forgetting over a task sequence and benchmark your own tasks
 
 ## API Reference
 
