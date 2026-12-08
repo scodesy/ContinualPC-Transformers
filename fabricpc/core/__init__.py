@@ -43,6 +43,7 @@ from fabricpc.core.energy import (
 from fabricpc.core.inference import (
     InferenceBase,
     InferenceSGD,
+    InferencePCALM,
     InferenceSGDNormClip,
     InferenceSGDNormClipDecay,
     InferenceSpikingPrecision,
@@ -106,6 +107,7 @@ __all__ = [
     # Inference
     "InferenceBase",
     "InferenceSGD",
+    "InferencePCALM",
     "InferenceSGDNormClip",
     "InferenceSGDNormClipDecay",
     "InferenceSpikingPrecision",

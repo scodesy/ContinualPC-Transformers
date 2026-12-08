@@ -30,7 +30,7 @@ from fabricpc.core.types import (
 )
 from fabricpc.graph_assembly import TaskMap, graph
 from fabricpc.graph_initialization import FeedforwardStateInit
-from fabricpc.nodes.base import NodeBase, SlotSpec
+from fabricpc.nodes.base import NodeBase, SlotSpec, add_dual_energy
 from fabricpc.nodes.identity import IdentityNode
 from fabricpc.nodes.linear import Linear
 from fabricpc.nodes.transformer_v2 import (
