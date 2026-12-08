@@ -49,6 +49,7 @@ def initial_state(problem: Problem) -> dict[str, Any]:
         "q": problem.q0,
         "u": zero,
         "incoming": zero,
+        "last_start": problem.q0,
         "sum": zeros,
         "last": zeros,
         "work": {
@@ -64,35 +65,61 @@ def initial_state(problem: Problem) -> dict[str, Any]:
     }
 
 
-def make_chunk(problem: Problem, *, eta: float, chunk_steps: int, update=None):
+def make_chunk(
+    problem: Problem,
+    *,
+    eta: float,
+    chunk_steps: int,
+    update=None,
+    alpha: float = 0.5,
+    primal_steps: int = 1,
+):
     """Continue primal/dual state; accumulate pre-dual stopped parameter partials."""
-    if chunk_steps < 1 or eta <= 0 or not math.isfinite(eta):
+    if (
+        chunk_steps < 1
+        or eta <= 0
+        or not math.isfinite(eta)
+        or alpha < 0
+        or not math.isfinite(alpha)
+        or primal_steps < 1
+        or int(primal_steps) != primal_steps
+    ):
         raise ValueError("invalid chunk settings")
     grad_q = jax.grad(problem.energy, argnums=1)
     grad_p = jax.grad(problem.energy, argnums=0)
 
     def step(_, state):
         q, u = state["q"], state["u"]
-        force = grad_q(problem.params, q, u)
         work = state["work"]
-        if update is None:
-            q = q - eta * force
+
+        def primal(_, carry):
+            q, work = carry
+            force = grad_q(problem.params, q, u)
+            if update is None:
+                q = q - eta * force
+            else:
+                q, counts = update(problem.params, q, u, force)
+                work = {
+                    n: (
+                        jnp.maximum(v, counts[n])
+                        if n == "max_cg_relative_residual"
+                        else v + counts[n]
+                    )
+                    for n, v in work.items()
+                }
+            return q, work
+
+        if primal_steps == 1:
+            q, work = primal(0, (q, work))
         else:
-            q, counts = update(problem.params, q, u, force)
-            work = {
-                n: (
-                    jnp.maximum(v, counts[n])
-                    if n == "max_cg_relative_residual"
-                    else v + counts[n]
-                )
-                for n, v in work.items()
-            }
+            q, work = jax.lax.fori_loop(0, primal_steps, primal, (q, work))
         g = grad_p(problem.params, jax.lax.stop_gradient(q), jax.lax.stop_gradient(u))
         total = jax.tree_util.tree_map(jnp.add, state["sum"], g)
         return {
             "q": q,
-            "u": u + 0.5 * problem.terms(problem.params, q)[0],
+            "u": u + alpha * problem.terms(problem.params, q)[0],
             "incoming": u,
+            "last_start": state["q"],
             "sum": total,
             "last": g,
             "work": work,
@@ -112,12 +139,23 @@ def make_readout(problem: Problem):
         force = jax.grad(problem.energy, argnums=1)(
             problem.params, state["q"], state["incoming"]
         )
+        before = jax.grad(problem.energy, argnums=1)(
+            problem.params, state["last_start"], state["incoming"]
+        )
+        after_dual = jax.grad(problem.energy, argnums=1)(
+            problem.params, state["q"], state["u"]
+        )
         physical_r = problem.unravel(residual)
         physical_f = problem.unravel(force)
         stats = {
             **state["work"],
             "residual_norm": jnp.linalg.norm(residual),
             "force_norm": jnp.linalg.norm(force),
+            "primal_force_before_norm": jnp.linalg.norm(before),
+            "primal_force_reduction_ratio": jnp.linalg.norm(force)
+            / jnp.maximum(jnp.linalg.norm(before), 1e-30),
+            "force_after_dual_norm": jnp.linalg.norm(after_dual),
+            "dual_increment_norm": jnp.linalg.norm(state["u"] - state["incoming"]),
             "physical_residual_norm": jnp.sqrt(
                 sum(
                     jnp.sum((physical_r[n] * problem.rscale[n]) ** 2)
@@ -151,6 +189,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", choices=["tiny", "bert"], default="bert")
     parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument("--alpha", type=float, default=0.5)
+    parser.add_argument("--primal-steps", type=int, default=1)
+    parser.add_argument("--cg-steps", type=int, default=64)
     parser.add_argument(
         "--method", choices=["rms", "coordinate", "global"], required=True
     )
@@ -160,6 +201,10 @@ def main(argv: list[str] | None = None) -> int:
     budgets = [float(x) for x in args.budgets.split(",")]
     if (
         args.batch < 0
+        or not math.isfinite(args.alpha)
+        or args.alpha < 0
+        or args.primal_steps < 1
+        or args.cg_steps < 1
         or not budgets
         or any(not math.isfinite(b) or b <= 0 for b in budgets)
         or budgets != sorted(set(budgets))
@@ -220,11 +265,18 @@ def main(argv: list[str] | None = None) -> int:
     elif args.method == "global":
         eta, chunk_steps = 0.5, 1
         update, calibration = make_krylov_update(
-            p, damping=0.01, cg_steps=64, eta=eta, live_curvature=True
+            p, damping=0.01, cg_steps=args.cg_steps, eta=eta, live_curvature=True
         )
     cal_seconds = time.monotonic() - cal_start
     state = initial_state(p)
-    kernel = make_chunk(p, eta=eta, chunk_steps=chunk_steps, update=update)
+    kernel = make_chunk(
+        p,
+        eta=eta,
+        chunk_steps=chunk_steps,
+        update=update,
+        alpha=args.alpha,
+        primal_steps=args.primal_steps,
+    )
     warm = time.monotonic()
     jax.block_until_ready(kernel(state))  # Discard warmup state; inference restarts.
     warm_seconds = time.monotonic() - warm
@@ -232,6 +284,7 @@ def main(argv: list[str] | None = None) -> int:
     cost, steps, records = cal_seconds, 0, []
     prefixes: dict[float, tuple[Any, int, float]] = {}
     read_seconds = 0.0
+    cycle_prefix, cycle_state, cycle_cost = None, None, None
     from diagnostics.pc_alm_probe import _assess
 
     for budget in budgets:
@@ -243,6 +296,10 @@ def main(argv: list[str] | None = None) -> int:
             state = jax.block_until_ready(kernel(state))
             cost += time.monotonic() - tick
             steps += chunk_steps
+            if args.method == "global" and steps == 2:
+                cycle_prefix = state["sum"]
+            if args.method == "global" and steps == 4:
+                cycle_state, cycle_cost = state, cost
         prefix, prefix_steps, prefix_cost = prefixes.get(
             budget, (initial_state(p)["sum"], 0, cal_seconds)
         )
@@ -265,6 +322,10 @@ def main(argv: list[str] | None = None) -> int:
             "overshoot_seconds": max(0.0, cost - budget),
             "solver_seconds": cost - cal_seconds,
             "steps": steps,
+            "primal_updates": steps * args.primal_steps,
+            "alpha": args.alpha,
+            "primal_steps_per_dual": args.primal_steps,
+            "cg_steps": args.cg_steps if args.method == "global" else 0,
             "window_steps": steps - prefix_steps,
             "window_start_step": prefix_steps,
             "window_start_cost_seconds": prefix_cost,
@@ -290,14 +351,33 @@ def main(argv: list[str] | None = None) -> int:
         if not record["finite"]:
             break
     after = params_hash(f.params)
+    fixed_cycle_record = None
+    if cycle_state is not None and cycle_prefix is not None:
+        tick = time.monotonic()
+        avg, endpoint, stats = jax.block_until_ready(
+            readout(cycle_state, cycle_prefix, jnp.asarray(2))
+        )
+        read_seconds += time.monotonic() - tick
+        fixed_cycle_record = {
+            "cycles": 4,
+            "window_cycles": 2,
+            "charged_cost_seconds": cycle_cost,
+            "primal_updates": 4 * args.primal_steps,
+            "modules": {n: decompose(_assess(v)) for n, v in avg.items()},
+            "endpoint_modules": {n: decompose(_assess(v)) for n, v in endpoint.items()},
+            "stats": {n: float(v) for n, v in stats.items()},
+        }
+        write_json(args.output / "cycle_4.json", fixed_cycle_record)
     summary = {
         "records": records,
+        "fixed_cycle_record": fixed_cycle_record,
         "parameter_hash_before": before,
         "parameter_hash_after": after,
         "training_updates": 0,
         "training_ready": False,
         "eta": eta,
-        "alpha": 0.5,
+        "alpha": args.alpha,
+        "primal_steps_per_dual": args.primal_steps,
         "beta": 0.1,
         "chunk_steps": chunk_steps,
         "calibration": calibration,

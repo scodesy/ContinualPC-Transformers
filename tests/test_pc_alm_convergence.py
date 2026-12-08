@@ -3,6 +3,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from diagnostics.pc_alm_convergence import decompose, make_chunk, initial_state
 from diagnostics.pc_alm_probe import make_fixture
@@ -92,7 +93,8 @@ def test_chunk_continuation_local_partials_and_averaging():
         )
 
 
-def test_cli_keeps_weights_frozen_and_records_actual_cost(tmp_path):
+@pytest.mark.parametrize("method", ["rms", "global"])
+def test_cli_keeps_weights_frozen_and_records_actual_cost(tmp_path, method):
     import json
     import pytest
     from diagnostics.pc_alm_convergence import main
@@ -102,9 +104,9 @@ def test_cli_keeps_weights_frozen_and_records_actual_cost(tmp_path):
         "--fixture",
         "tiny",
         "--method",
-        "rms",
+        method,
         "--budgets",
-        ".005,.01",
+        "2" if method == "global" else ".005,.01",
         "--output",
         str(output),
     ]
@@ -112,8 +114,59 @@ def test_cli_keeps_weights_frozen_and_records_actual_cost(tmp_path):
     s = json.loads((output / "summary.json").read_text())
     assert s["parameter_hash_before"] == s["parameter_hash_after"]
     assert s["training_updates"] == 0 and s["training_ready"] is False
+    if method == "global":
+        assert s["fixed_cycle_record"]["cycles"] == 4
+        assert s["fixed_cycle_record"]["window_cycles"] == 2
     for r in s["records"]:
         assert r["charged_cost_seconds"] >= r["target_cost_seconds"]
         assert 0 < r["window_steps"] <= r["steps"]
     with pytest.raises(FileExistsError):
         main(args)
+
+
+def test_primal_substeps_hold_dual_fixed_and_do_not_unroll_partials():
+    from types import SimpleNamespace
+    from fabricpc.core.types import GraphParams, NodeParams
+
+    with jax.enable_x64():
+        params = GraphParams(
+            nodes={"h": NodeParams(weights={"w": jnp.array(2.0)}, biases={})}
+        )
+
+        def energy(p, q, u):
+            residual = q - p.nodes["h"].weights["w"]
+            return jnp.sum(0.5 * residual**2 + 0.5 * q**2 + u * residual)
+
+        p = SimpleNamespace(
+            params=params,
+            q0=jnp.array([2.0]),
+            energy=energy,
+            terms=lambda p, q: (q - p.nodes["h"].weights["w"], 0.5 * jnp.sum(q * q)),
+        )
+        initial = initial_state(p)
+        substeps = make_chunk(p, eta=0.1, chunk_steps=1, primal_steps=4, alpha=0.0)(
+            initial
+        )
+        singles = make_chunk(p, eta=0.1, chunk_steps=4, alpha=0.0)(initial)
+        np.testing.assert_allclose(substeps["q"], singles["q"], atol=1e-12)
+        np.testing.assert_array_equal(substeps["u"], jnp.zeros(1))
+        # Local derivative is -residual; differentiating through inference differs.
+        np.testing.assert_allclose(
+            substeps["last"].nodes["h"].weights["w"], 2.0 - substeps["q"][0], atol=1e-12
+        )
+        fast = make_chunk(p, eta=0.1, chunk_steps=1, alpha=0.5)(initial)
+        slow = make_chunk(p, eta=0.1, chunk_steps=1, alpha=0.1)(initial)
+        np.testing.assert_array_equal(fast["q"], slow["q"])
+        np.testing.assert_allclose(fast["u"], 5 * slow["u"], atol=1e-12)
+        assert not np.allclose(
+            make_chunk(p, eta=0.1, chunk_steps=2, alpha=0.5)(initial)["q"],
+            make_chunk(p, eta=0.1, chunk_steps=2, alpha=0.1)(initial)["q"],
+        )
+
+
+def test_invalid_accuracy_controls():
+    import pytest
+
+    for kwargs in [{"alpha": -1.0}, {"alpha": float("nan")}, {"primal_steps": 0}]:
+        with pytest.raises(ValueError):
+            make_chunk(None, eta=0.1, chunk_steps=1, **kwargs)
