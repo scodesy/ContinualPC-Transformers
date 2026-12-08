@@ -1,0 +1,317 @@
+"""Cost-accounted continuous ALM trajectories. Frozen weights; no training path."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import math
+from pathlib import Path
+import subprocess
+import time
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+
+from diagnostics.pc_alm_conditioning import equilibrate, make_krylov_update
+from diagnostics.pc_alm_numerics import Problem, conditioning
+from diagnostics.pc_alm_probe import make_fixture
+from diagnostics.pc_equilibrium_probe import write_json
+from fabricpc.experiments.forgetting_benchmark.sequential_trainer import params_hash
+
+
+def decompose(row: dict[str, Any]) -> dict[str, Any]:
+    """Positive scalar oracle diagnoses direction error; never changes a gradient."""
+    ratio_value, cosine_value = row["norm_ratio"], row["cosine"]
+    ratio = float(ratio_value) if ratio_value is not None else float("nan")
+    cosine = float(cosine_value) if cosine_value is not None else float("nan")
+    if not math.isfinite(ratio) or not math.isfinite(cosine):
+        return {
+            **row,
+            "best_positive_scale": None,
+            "error_after_oracle_scale": None,
+            "reconstructed_error": None,
+        }
+    cosine = max(-1.0, min(1.0, cosine))
+    positive_cos = max(0.0, cosine) if row["pc_norm"] > 0 else 0.0
+    return {
+        **row,
+        "best_positive_scale": positive_cos / ratio if ratio > 0 else 0.0,
+        "error_after_oracle_scale": math.sqrt(max(0.0, 1 - positive_cos**2)),
+        "reconstructed_error": math.sqrt(max(0.0, 1 + ratio**2 - 2 * ratio * cosine)),
+    }
+
+
+def initial_state(problem: Problem) -> dict[str, Any]:
+    zero = jnp.zeros_like(problem.q0)
+    zeros = jax.tree_util.tree_map(jnp.zeros_like, problem.params)
+    return {
+        "q": problem.q0,
+        "u": zero,
+        "incoming": zero,
+        "sum": zeros,
+        "last": zeros,
+        "work": {
+            name: jnp.array(0.0, problem.q0.dtype)
+            for name in (
+                "cg_iterations",
+                "hessian_operator_calls",
+                "backtracks",
+                "failed_primal_steps",
+                "max_cg_relative_residual",
+            )
+        },
+    }
+
+
+def make_chunk(problem: Problem, *, eta: float, chunk_steps: int, update=None):
+    """Continue primal/dual state; accumulate pre-dual stopped parameter partials."""
+    if chunk_steps < 1 or eta <= 0 or not math.isfinite(eta):
+        raise ValueError("invalid chunk settings")
+    grad_q = jax.grad(problem.energy, argnums=1)
+    grad_p = jax.grad(problem.energy, argnums=0)
+
+    def step(_, state):
+        q, u = state["q"], state["u"]
+        force = grad_q(problem.params, q, u)
+        work = state["work"]
+        if update is None:
+            q = q - eta * force
+        else:
+            q, counts = update(problem.params, q, u, force)
+            work = {
+                n: (
+                    jnp.maximum(v, counts[n])
+                    if n == "max_cg_relative_residual"
+                    else v + counts[n]
+                )
+                for n, v in work.items()
+            }
+        g = grad_p(problem.params, jax.lax.stop_gradient(q), jax.lax.stop_gradient(u))
+        total = jax.tree_util.tree_map(jnp.add, state["sum"], g)
+        return {
+            "q": q,
+            "u": u + 0.5 * problem.terms(problem.params, q)[0],
+            "incoming": u,
+            "sum": total,
+            "last": g,
+            "work": work,
+        }
+
+    return jax.jit(lambda state: jax.lax.fori_loop(0, chunk_steps, step, state))
+
+
+def make_readout(problem: Problem):
+    def readout(state, prefix, window):
+        denominator = problem.beta * problem.count
+        tail = jax.tree_util.tree_map(
+            lambda a, b: (a - b) / (window * denominator), state["sum"], prefix
+        )
+        endpoint = jax.tree_util.tree_map(lambda g: g / denominator, state["last"])
+        residual = problem.terms(problem.params, state["q"])[0]
+        force = jax.grad(problem.energy, argnums=1)(
+            problem.params, state["q"], state["incoming"]
+        )
+        physical_r = problem.unravel(residual)
+        physical_f = problem.unravel(force)
+        stats = {
+            **state["work"],
+            "residual_norm": jnp.linalg.norm(residual),
+            "force_norm": jnp.linalg.norm(force),
+            "physical_residual_norm": jnp.sqrt(
+                sum(
+                    jnp.sum((physical_r[n] * problem.rscale[n]) ** 2)
+                    for n in problem.names
+                )
+            ),
+            "physical_force_norm": jnp.sqrt(
+                sum(
+                    jnp.sum((physical_f[n] / problem.cscale[n]) ** 2)
+                    for n in problem.names
+                )
+            ),
+            "dual_norm": jnp.linalg.norm(state["incoming"]),
+            "displacement_norm": jnp.linalg.norm(state["q"] - problem.q0),
+        }
+        from diagnostics.pc_alm_probe import _alignment
+
+        def compare(g):
+            return {
+                n: _alignment(v, problem.bp.nodes[n])
+                for n, v in g.nodes.items()
+                if jax.tree_util.tree_leaves(v)
+            }
+
+        return compare(tail), compare(endpoint), stats
+
+    return jax.jit(readout)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fixture", choices=["tiny", "bert"], default="bert")
+    parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument(
+        "--method", choices=["rms", "coordinate", "global"], required=True
+    )
+    parser.add_argument("--budgets", default="12,24,48")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    budgets = [float(x) for x in args.budgets.split(",")]
+    if (
+        args.batch < 0
+        or not budgets
+        or any(not math.isfinite(b) or b <= 0 for b in budgets)
+        or budgets != sorted(set(budgets))
+    ):
+        parser.error(
+            "need unique increasing positive finite budgets and nonnegative batch"
+        )
+    args.output.mkdir(parents=True, exist_ok=False)
+    started = time.monotonic()
+    jax.config.update("jax_enable_x64", True)
+    f = make_fixture(args.fixture, num_batches=max(4, args.batch + 1), seed=0)
+    f.params = jax.tree_util.tree_map(lambda p: p.astype(jnp.float64), f.params)
+    before = params_hash(f.params)
+    p = Problem(f, args.batch, "rms_coordinates", 0.1)
+    root = Path(__file__).resolve().parents[1]
+    paths = [
+        Path(__file__),
+        root / "diagnostics/pc_alm_numerics.py",
+        root / "diagnostics/pc_alm_conditioning.py",
+        root / "diagnostics/pc_alm_probe.py",
+        root / "diagnostics/pc_equilibrium_probe.py",
+        *sorted((root / "fabricpc").rglob("*.py")),
+    ]
+    snapshots = args.output / "source_by_sha"
+    snapshots.mkdir()
+    hashes = {}
+    for path in paths:
+        content = path.read_bytes()
+        sha = hashlib.sha256(content).hexdigest()
+        hashes[str(path.relative_to(root))] = sha
+        (snapshots / f"{sha}.py").write_bytes(content)
+    manifest = {
+        "arguments": {**vars(args), "output": str(args.output)},
+        "fixture": f.provenance,
+        "parameter_hash_before": before,
+        "git_revision": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True
+        ).strip(),
+        "git_branch": subprocess.check_output(
+            ["git", "branch", "--show-current"], text=True
+        ).strip(),
+        "source_sha256": hashes,
+        "jax_version": jax.__version__,
+        "devices": [str(x) for x in jax.devices()],
+        "dtype": "float64",
+        "timing_policy": "calibration including compilation + synchronized warmed solver execution; excludes kernel warmup, fixture/BP setup and readout; chunk overshoot recorded",
+    }
+    write_json(args.output / "manifest.json", manifest)
+    setup_seconds = time.monotonic() - started
+    cal_start = time.monotonic()
+    calibration: dict[str, Any] = {}
+    eta, update, chunk_steps = 0.002, None, 8
+    if args.method == "coordinate":
+        p, calibration = equilibrate(p, rounds=3, probes=8, grouping="coordinate")
+        geometry = conditioning(p, iterations=8)
+        eta = min(0.02, 0.8 / geometry["sigma_max_estimate"] ** 2)
+        calibration["geometry"] = geometry
+    elif args.method == "global":
+        eta, chunk_steps = 0.5, 1
+        update, calibration = make_krylov_update(
+            p, damping=0.01, cg_steps=64, eta=eta, live_curvature=True
+        )
+    cal_seconds = time.monotonic() - cal_start
+    state = initial_state(p)
+    kernel = make_chunk(p, eta=eta, chunk_steps=chunk_steps, update=update)
+    warm = time.monotonic()
+    jax.block_until_ready(kernel(state))  # Discard warmup state; inference restarts.
+    warm_seconds = time.monotonic() - warm
+    readout = make_readout(p)
+    cost, steps, records = cal_seconds, 0, []
+    prefixes: dict[float, tuple[Any, int, float]] = {}
+    read_seconds = 0.0
+    from diagnostics.pc_alm_probe import _assess
+
+    for budget in budgets:
+        while cost < budget or steps == 0:
+            for target in budgets:
+                if cost >= target / 2 and target not in prefixes:
+                    prefixes[target] = (state["sum"], steps, cost)
+            tick = time.monotonic()
+            state = jax.block_until_ready(kernel(state))
+            cost += time.monotonic() - tick
+            steps += chunk_steps
+        prefix, prefix_steps, prefix_cost = prefixes.get(
+            budget, (initial_state(p)["sum"], 0, cal_seconds)
+        )
+        # At least one step; an initial compilation-calibration overrun is explicit.
+        if steps == prefix_steps:
+            prefix, prefix_steps, prefix_cost = initial_state(p)["sum"], 0, cal_seconds
+        tick = time.monotonic()
+        avg, endpoint, stats = jax.block_until_ready(
+            readout(state, prefix, jnp.asarray(steps - prefix_steps))
+        )
+        read_seconds += time.monotonic() - tick
+        modules = {n: decompose(_assess(row)) for n, row in avg.items()}
+        endpoints = {n: decompose(_assess(row)) for n, row in endpoint.items()}
+        finite = all(math.isfinite(float(v)) for v in stats.values())
+        record = {
+            "batch": args.batch,
+            "method": args.method,
+            "target_cost_seconds": budget,
+            "charged_cost_seconds": cost,
+            "overshoot_seconds": max(0.0, cost - budget),
+            "solver_seconds": cost - cal_seconds,
+            "steps": steps,
+            "window_steps": steps - prefix_steps,
+            "window_start_step": prefix_steps,
+            "window_start_cost_seconds": prefix_cost,
+            "modules": modules,
+            "endpoint_modules": endpoints,
+            "stats": {n: float(v) for n, v in stats.items()},
+            "finite": finite
+            and all(r["status"] != "nonfinite" for r in modules.values()),
+            "passed": finite
+            and float(stats["failed_primal_steps"]) == 0
+            and all(r["passed"] for r in modules.values()),
+        }
+        records.append(record)
+        write_json(args.output / f"record_{budget:g}.json", record)
+        worst = max(
+            r["relative_error"] if r["relative_error"] is not None else float("inf")
+            for r in modules.values()
+        )
+        print(
+            f"{args.method} batch={args.batch} budget={budget:g}s actual={cost:.3f}s steps={steps} worst={worst:.6g}",
+            flush=True,
+        )
+        if not record["finite"]:
+            break
+    after = params_hash(f.params)
+    summary = {
+        "records": records,
+        "parameter_hash_before": before,
+        "parameter_hash_after": after,
+        "training_updates": 0,
+        "training_ready": False,
+        "eta": eta,
+        "alpha": 0.5,
+        "beta": 0.1,
+        "chunk_steps": chunk_steps,
+        "calibration": calibration,
+        "calibration_seconds": cal_seconds,
+        "setup_seconds": setup_seconds,
+        "kernel_compile_warmup_seconds": warm_seconds,
+        "readout_seconds": read_seconds,
+        "process_seconds": time.monotonic() - started,
+    }
+    write_json(args.output / "summary.json", summary)
+    if after != before:
+        raise RuntimeError("parameters changed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
